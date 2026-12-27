@@ -1,0 +1,11 @@
+# Large binary images are published via GitHub Releases, not git history
+*.iso
+*.iso.bak
+*.bak
+*.img
+_kt/
+*.log
+__pycache__/
+*.pyc
+.DS_Store
+Thumbs.db

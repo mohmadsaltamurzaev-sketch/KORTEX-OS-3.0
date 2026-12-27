@@ -1,0 +1,432 @@
+#!/usr/bin/env python3
+"""KORTEX OS 3.0 Disk Installer (CLI and JSON status backend)."""
+import argparse
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+STATUS_FILE = Path("/run/kortex-install-status.json")
+TARGET_MNT = Path("/mnt/kortex_target")
+
+
+def write_status(state, percent, step, message, error=None, log_line=None):
+    data = {
+        "state": state,
+        "percent": percent,
+        "step": step,
+        "message": message,
+        "error": error,
+        "logs": [],
+        "updated": time.time(),
+    }
+    if STATUS_FILE.exists():
+        try:
+            old = json.loads(STATUS_FILE.read_text(encoding="utf-8"))
+            data["logs"] = old.get("logs", [])[-80:]
+        except Exception:
+            pass
+    if log_line:
+        data["logs"].append(log_line)
+    elif message:
+        data["logs"].append(f"[{percent}%] {message}")
+    STATUS_FILE.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+
+
+def run_cmd(cmd, check=True, env=None, stdin_text=None):
+    merged_env = os.environ.copy()
+    merged_env["DEBIAN_FRONTEND"] = "noninteractive"
+    merged_env["LC_ALL"] = "C"
+    if env:
+        merged_env.update(env)
+    proc = subprocess.run(
+        cmd,
+        input=stdin_text,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        env=merged_env,
+    )
+    if check and proc.returncode != 0:
+        raise RuntimeError(f"Command failed ({' '.join(cmd)}): {proc.stdout.strip()}")
+    return proc.returncode, proc.stdout
+
+
+def part_path(disk: str, num: int) -> str:
+    if disk[-1].isdigit():
+        return f"{disk}p{num}"
+    return f"{disk}{num}"
+
+
+def find_live_medium() -> Path:
+    for p in (Path("/run/live/medium"), Path("/lib/live/mount/medium")):
+        if (p / "live" / "filesystem.squashfs").exists():
+            return p
+    raise RuntimeError("Live filesystem.squashfs not found. Boot from Live USB to install.")
+
+
+def get_live_disk() -> str:
+    for mnt in ("/run/live/medium", "/lib/live/mount/medium", "/"):
+        rc, out = run_cmd(["findmnt", "-n", "-o", "SOURCE", mnt], check=False)
+        src = out.strip()
+        if rc == 0 and src.startswith("/dev/"):
+            rc2, pk = run_cmd(["lsblk", "-no", "PKNAME", src], check=False)
+            pk = pk.strip()
+            if rc2 == 0 and pk:
+                return f"/dev/{pk}"
+            if re.match(r"^/dev/(nvme\d+n\d+|mmcblk\d+)p\d+$", src):
+                return re.sub(r"p\d+$", "", src)
+            if re.match(r"^/dev/(sd|vd|hd|xvd)[a-z]+\d+$", src):
+                return re.sub(r"\d+$", "", src)
+            return src
+    return ""
+
+
+def list_disks():
+    live_disk = get_live_disk()
+    rc, out = run_cmd(
+        ["lsblk", "-J", "-b", "-d", "-o", "NAME,SIZE,MODEL,TRAN,RM,RO,TYPE"],
+        check=False,
+    )
+    if rc != 0:
+        return []
+    info = json.loads(out)
+    result = []
+    for dev in info.get("blockdevices", []):
+        if dev.get("type") != "disk":
+            continue
+        name = dev.get("name", "")
+        if not name or name.startswith("loop") or name.startswith("ram") or name.startswith("zram"):
+            continue
+        path = f"/dev/{name}"
+        size = int(dev.get("size") or 0)
+        if size < 1024 * 1024 * 512:
+            continue
+        is_live = (path == live_disk)
+        result.append({
+            "path": path,
+            "name": name,
+            "size_bytes": size,
+            "size_gb": round(size / (1024 ** 3), 1),
+            "model": (dev.get("model") or "Generic Disk").strip(),
+            "tran": (dev.get("tran") or "").strip(),
+            "removable": str(dev.get("rm")).lower() in ("1", "true"),
+            "readonly": str(dev.get("ro")).lower() in ("1", "true"),
+            "is_live_media": is_live,
+        })
+    return result
+
+
+def unmount_disk_tree(disk: str):
+    run_cmd(["swapoff", "-a"], check=False)
+    # Unmount target mount first if leftover
+    for sub in (
+        TARGET_MNT / "sys/firmware/efi/efivars",
+        TARGET_MNT / "dev/pts",
+        TARGET_MNT / "dev",
+        TARGET_MNT / "proc",
+        TARGET_MNT / "sys",
+        TARGET_MNT / "run",
+        TARGET_MNT / "boot/efi",
+        TARGET_MNT,
+    ):
+        run_cmd(["umount", "-lf", str(sub)], check=False)
+
+    rc, out = run_cmd(["lsblk", "-nr", "-o", "NAME,MOUNTPOINT", disk], check=False)
+    if rc == 0:
+        lines = [ln.strip() for ln in out.splitlines() if ln.strip()]
+        for ln in reversed(lines):
+            parts = ln.split(None, 1)
+            dev_p = f"/dev/{parts[0]}"
+            if len(parts) > 1 and parts[1]:
+                run_cmd(["umount", "-lf", dev_p], check=False)
+
+
+def configure_user(target_root: Path, username: str, password: str):
+    username = re.sub(r"[^a-z0-9_-]", "", username.lower()) or "kortex"
+    if username == "kortex":
+        run_cmd(["chroot", str(target_root), "chpasswd"], stdin_text=f"kortex:{password}\n")
+        return
+
+    # Create custom user and update autologin
+    rc, _ = run_cmd(["chroot", str(target_root), "id", username], check=False)
+    if rc != 0:
+        run_cmd([
+            "chroot", str(target_root),
+            "useradd", "-m", "-s", "/bin/bash", "-G", "sudo,audio,video,netdev,plugdev", username,
+        ])
+    run_cmd(["chroot", str(target_root), "chpasswd"], stdin_text=f"{username}:{password}\n")
+    sudo_file = target_root / "etc/sudoers.d" / username
+    sudo_file.write_text(f"{username} ALL=(ALL) NOPASSWD:ALL\n", encoding="utf-8")
+    os.chmod(sudo_file, 0o440)
+
+    # Copy kortex desktop configs
+    src_home = target_root / "home/kortex"
+    dst_home = target_root / "home" / username
+    for rel in (".xinitrc", ".bash_profile", ".config"):
+        s = src_home / rel
+        d = dst_home / rel
+        if s.exists():
+            if s.is_dir():
+                if d.exists():
+                    shutil.rmtree(d)
+                shutil.copytree(s, d)
+            else:
+                shutil.copy2(s, d)
+    run_cmd(["chroot", str(target_root), "chown", "-R", f"{username}:{username}", f"/home/{username}"])
+
+    override = target_root / "etc/systemd/system/getty@tty1.service.d/override.conf"
+    override.parent.mkdir(parents=True, exist_ok=True)
+    override.write_text(
+        f"[Service]\nExecStart=\nExecStart=-/sbin/agetty --autologin {username} --noclear %I $TERM\n",
+        encoding="utf-8",
+    )
+
+
+def install_to_disk(disk: str, username: str = "kortex", password: str = "kortex", hostname: str = "kortex-laptop"):
+    try:
+        write_status("running", 2, "validate", f"Проверка диска {disk}...")
+        if not disk.startswith("/dev/") or not Path(disk).exists():
+            raise RuntimeError(f"Устройство {disk} не найдено")
+
+        live_disk = get_live_disk()
+        if live_disk and disk == live_disk:
+            raise RuntimeError(f"Нельзя устанавливать на загрузочную флешку ({disk})")
+
+        disks = list_disks()
+        found = next((d for d in disks if d["path"] == disk), None)
+        if not found:
+            raise RuntimeError(f"Диск {disk} недоступен для установки")
+        if found["size_bytes"] < 4 * 1024 ** 3:
+            raise RuntimeError("Требуется диск объёмом не менее 4 ГБ")
+
+        live_med = find_live_medium()
+        squashfs = live_med / "live" / "filesystem.squashfs"
+
+        hostname = re.sub(r"[^a-zA-Z0-9-]", "", hostname) or "kortex-laptop"
+        username = re.sub(r"[^a-z0-9_-]", "", username.lower()) or "kortex"
+        if not password:
+            password = "kortex"
+
+        write_status("running", 8, "partition", f"Разметка диска {disk} (GPT: BIOS + UEFI)...")
+        unmount_disk_tree(disk)
+        run_cmd(["wipefs", "-af", disk], check=False)
+        run_cmd(["parted", "-s", disk, "mklabel", "gpt"])
+        run_cmd(["parted", "-s", disk, "mkpart", "primary", "1MiB", "3MiB"])
+        run_cmd(["parted", "-s", disk, "set", "1", "bios_grub", "on"])
+        run_cmd(["parted", "-s", disk, "mkpart", "primary", "fat32", "3MiB", "515MiB"])
+        run_cmd(["parted", "-s", disk, "set", "2", "esp", "on"])
+        run_cmd(["parted", "-s", disk, "mkpart", "primary", "ext4", "515MiB", "100%"])
+        run_cmd(["partprobe", disk], check=False)
+        run_cmd(["udevadm", "settle", "--timeout=10"], check=False)
+
+        p2 = part_path(disk, 2)
+        p3 = part_path(disk, 3)
+        for _ in range(20):
+            if Path(p2).exists() and Path(p3).exists():
+                break
+            time.sleep(0.3)
+        if not Path(p2).exists() or not Path(p3).exists():
+            raise RuntimeError(f"Разделы {p2}/{p3} не появились после разметки")
+
+        write_status("running", 15, "format", "Форматирование EFI (FAT32) и корневого раздела (ext4)...")
+        run_cmd(["mkfs.vfat", "-F", "32", "-n", "KORTEX_EFI", p2])
+        run_cmd(["mkfs.ext4", "-F", "-L", "KORTEX_ROOT", p3])
+
+        TARGET_MNT.mkdir(parents=True, exist_ok=True)
+        run_cmd(["mount", p3, str(TARGET_MNT)])
+        (TARGET_MNT / "boot/efi").mkdir(parents=True, exist_ok=True)
+        run_cmd(["mount", p2, str(TARGET_MNT / "boot/efi")])
+
+        write_status("running", 22, "unpack", "Распаковка системы KORTEX OS 3.0 на диск...")
+        # Estimate target unpacked size via unsquashfs -s (bytes) or fallback 1.6 GB
+        est_bytes = 1600 * 1024 * 1024
+        rc_s, out_s = run_cmd(["unsquashfs", "-s", str(squashfs)], check=False)
+        if rc_s == 0:
+            m = re.search(r"Filesystem size\s+(\d+)\s+bytes", out_s)
+            # squashfs size * 2.5 rough estimate
+            if m:
+                est_bytes = max(int(m.group(1)) * 2.4, 512 * 1024 * 1024)
+
+        proc = subprocess.Popen(
+            ["unsquashfs", "-f", "-n", "-d", str(TARGET_MNT), str(squashfs)],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+        )
+        while proc.poll() is None:
+            try:
+                st = os.statvfs(str(TARGET_MNT))
+                used = (st.f_blocks - st.f_bfree) * st.f_frsize
+                pct = min(76, 22 + int((used / est_bytes) * 54))
+                mb = round(used / (1024 * 1024))
+                write_status("running", pct, "unpack", f"Копирование файлов системы ({mb} МБ)...")
+            except Exception:
+                pass
+            time.sleep(1.5)
+
+        un_out = proc.stdout.read() if proc.stdout else ""
+        if proc.returncode != 0:
+            raise RuntimeError(f"Ошибка распаковки squashfs: {un_out.strip()}")
+
+        write_status("running", 78, "config", "Настройка fstab, пользователя и ядра...")
+        # Ensure kernel & initrd exist in /boot
+        boot_dir = TARGET_MNT / "boot"
+        boot_dir.mkdir(parents=True, exist_ok=True)
+        if not list(boot_dir.glob("vmlinuz-*")):
+            shutil.copy2(live_med / "live/vmlinuz", boot_dir / "vmlinuz-kortex")
+        if not list(boot_dir.glob("initrd.img-*")):
+            shutil.copy2(live_med / "live/initrd", boot_dir / "initrd.img-kortex")
+
+        _, root_uuid = run_cmd(["blkid", "-s", "UUID", "-o", "value", p3])
+        _, efi_uuid = run_cmd(["blkid", "-s", "UUID", "-o", "value", p2])
+        root_uuid = root_uuid.strip()
+        efi_uuid = efi_uuid.strip()
+
+        (TARGET_MNT / "etc/fstab").write_text(
+            f"# KORTEX OS 3.0 fstab\n"
+            f"UUID={root_uuid}  /          ext4  errors=remount-ro,noatime  0  1\n"
+            f"UUID={efi_uuid}   /boot/efi  vfat  umask=0077                 0  1\n",
+            encoding="utf-8",
+        )
+        (TARGET_MNT / "etc/hostname").write_text(f"{hostname}\n", encoding="utf-8")
+        (TARGET_MNT / "etc/hosts").write_text(
+            f"127.0.0.1\tlocalhost\n127.0.1.1\t{hostname}\n",
+            encoding="utf-8",
+        )
+
+        configure_user(TARGET_MNT, username, password)
+
+        write_status("running", 86, "grub", "Установка загрузчика GRUB (UEFI + BIOS)...")
+        for mp in ("dev", "dev/pts", "proc", "sys", "run"):
+            dst = TARGET_MNT / mp
+            dst.mkdir(parents=True, exist_ok=True)
+            src = Path("/") / mp
+            if mp == "dev/pts":
+                run_cmd(["mount", "--bind", "/dev/pts", str(dst)])
+            elif mp == "proc":
+                run_cmd(["mount", "-t", "proc", "proc", str(dst)])
+            elif mp == "sys":
+                run_cmd(["mount", "-t", "sysfs", "sysfs", str(dst)])
+            else:
+                run_cmd(["mount", "--bind", str(src), str(dst)])
+
+        efivars = Path("/sys/firmware/efi/efivars")
+        if efivars.exists():
+            t_efivars = TARGET_MNT / "sys/firmware/efi/efivars"
+            t_efivars.mkdir(parents=True, exist_ok=True)
+            run_cmd(["mount", "--bind", str(efivars), str(t_efivars)], check=False)
+
+        grub_default = TARGET_MNT / "etc/default/grub"
+        grub_default.write_text(
+            'GRUB_DEFAULT=0\n'
+            'GRUB_TIMEOUT=2\n'
+            'GRUB_DISTRIBUTOR="KORTEX OS 3.0"\n'
+            'GRUB_CMDLINE_LINUX_DEFAULT="quiet splash"\n'
+            'GRUB_CMDLINE_LINUX=""\n',
+            encoding="utf-8",
+        )
+
+        # Install both BIOS MBR and UEFI removable (+ NVRAM if UEFI booted)
+        rc_pc, out_pc = run_cmd(
+            ["chroot", str(TARGET_MNT), "grub-install", "--target=i386-pc", "--recheck", disk],
+            check=False,
+        )
+        if rc_pc != 0:
+            write_status("running", 89, "grub", "BIOS GRUB пропущен, установка UEFI GRUB...", log_line=out_pc.strip())
+
+        run_cmd([
+            "chroot", str(TARGET_MNT), "grub-install",
+            "--target=x86_64-efi", "--efi-directory=/boot/efi",
+            "--bootloader-id=KORTEX", "--removable", "--no-nvram",
+        ])
+
+        if Path("/sys/firmware/efi").exists():
+            run_cmd([
+                "chroot", str(TARGET_MNT), "grub-install",
+                "--target=x86_64-efi", "--efi-directory=/boot/efi",
+                "--bootloader-id=KORTEX", "--recheck",
+            ], check=False)
+
+        write_status("running", 95, "grub_cfg", "Генерация конфигурации загрузчика...")
+        run_cmd(["chroot", str(TARGET_MNT), "update-grub"])
+
+        write_status("running", 98, "cleanup", "Синхронизация и размонтирование разделов...")
+        run_cmd(["sync"], check=False)
+        unmount_disk_tree(disk)
+
+        write_status(
+            "done",
+            100,
+            "done",
+            f"KORTEX OS 3.0 успешно установлена на {disk}! Извлеките флешку и перезагрузите ноутбук.",
+        )
+        return 0
+    except Exception as exc:
+        unmount_disk_tree(disk)
+        write_status("error", 0, "error", f"Ошибка установки: {exc}", error=str(exc))
+        return 1
+
+
+def interactive_cli():
+    print("======================================================")
+    print("   KORTEX OS 3.0 — Консольный установщик на ноутбук   ")
+    print("======================================================")
+    if os.geteuid() != 0:
+        print("Запустите от root: sudo kortex-install")
+        sys.exit(1)
+
+    disks = [d for d in list_disks() if not d["is_live_media"]]
+    if not disks:
+        print("Подходящие внутренние диски не найдены.")
+        sys.exit(1)
+
+    print("\nДоступные диски для установки:")
+    for i, d in enumerate(disks, 1):
+        print(f"  [{i}] {d['path']}  ({d['size_gb']} ГБ) — {d['model']} [{d['tran'] or 'disk'}]")
+
+    choice = input("\nВыберите номер диска (или q для выхода): ").strip()
+    if choice.lower() == "q" or not choice.isdigit():
+        sys.exit(0)
+    idx = int(choice) - 1
+    if idx < 0 or idx >= len(disks):
+        print("Неверный выбор.")
+        sys.exit(1)
+
+    disk = disks[idx]["path"]
+    print(f"\nВНИМАНИЕ! Все данные на диске {disk} будут полностью удалены!")
+    confirm = input("Введите YES для продолжения: ").strip()
+    if confirm != "YES":
+        print("Отменено.")
+        sys.exit(0)
+
+    user = input("Имя пользователя [kortex]: ").strip() or "kortex"
+    pw = input("Пароль пользователя [kortex]: ").strip() or "kortex"
+    host = input("Имя компьютера [kortex-laptop]: ").strip() or "kortex-laptop"
+    rc = install_to_disk(disk, user, pw, host)
+    if rc == 0:
+        print("\n[OK] Установка завершена! Выполните reboot и извлеките флешку.")
+    else:
+        print("\n[!] Установка завершилась с ошибкой. См. /run/kortex-install-status.json")
+    sys.exit(rc)
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description="KORTEX OS 3.0 Disk Installer")
+    parser.add_argument("--disk", help="Target disk path, e.g. /dev/sda or /dev/nvme0n1")
+    parser.add_argument("--user", default="kortex")
+    parser.add_argument("--password", default="kortex")
+    parser.add_argument("--hostname", default="kortex-laptop")
+    parser.add_argument("--list-disks", action="store_true")
+    args = parser.parse_args()
+
+    if args.list_disks:
+        print(json.dumps(list_disks(), ensure_ascii=False, indent=2))
+        sys.exit(0)
+    if args.disk:
+        sys.exit(install_to_disk(args.disk, args.user, args.password, args.hostname))
+    interactive_cli()
